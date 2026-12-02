@@ -284,6 +284,18 @@ impl SignalManager {
             .collect()
     }
 
+    /// 本实例未到终态的平仓信号（含未 ack 的 Created/Validated）。
+    ///
+    /// 订单状态驱动收口前用它确认同一标的没有其它平仓腿在途：CTP 平今/
+    /// 平昨拆腿时，第一条腿 Filled 不能提前把子仓置 Closed。
+    pub fn pending_close_intents(&self) -> Vec<SignalIntent> {
+        self.own_rows()
+            .iter()
+            .filter(|m| m.status.is_pending() && m.intent.kind == IntentKind::Close)
+            .map(|m| m.intent.clone())
+            .collect()
+    }
+
     /// 在途订单（Submitted/Accepted 且持有 cid）：看门狗轮询用。
     /// 返回 (signal_id, client_order_id, intent.created_event_time)。
     pub fn in_flight_orders(&self) -> Vec<(String, String, DateTime<Utc>)> {

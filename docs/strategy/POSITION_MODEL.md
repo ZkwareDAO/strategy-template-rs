@@ -115,6 +115,26 @@ PendingOpen -> OpenRequested -> Active -> CloseRequested -> Closed
 4. 提交成功后 `Active -> CloseRequested`；全部腿被拒则保持 `Active`，下一轮可重试。
 5. 成交后扣减 `qty`、累计 `realized_pnl`；剩余量归零进入 `Closed`。
 
+### 4.1.1 实盘订单状态收口
+
+live 平仓腿回报 `FILLED` 时，actor 不等下一根 bar 的成交同步，也不依赖
+回报帧的 `filled_size`：同一标的没有其它在途平仓腿（CTP 平今/平昨需等
+最后一条腿终结）时，直接把子仓置 `Closed`——`closed_at` 取回报事件时间，
+`realized_pnl` 保持服务端权威口径（0），`history_position.exit_reason`
+记 `order_filled`，并立即收口总仓、刷新 NAV、落盘。成交回报仍按原有
+`sync_slot_fills` 幂等落账；远程 `RemoteFlat` 对账继续作为兜底。
+
+### 4.1.2 远程账本收口（手动平仓）
+
+远程仓位是最终事实：`get_positions` 按 `position_check_interval_secs`（默认 60s）
+周期对账，另在启动装配、`Reconcile` 命令、ReduceOnly 拒单后触发。查询失败的
+slot 保留旧镜像（fail-open），确认的空仓采纳进镜像后经 `reconcile_remote`
+收敛：任意非终态子仓 `RemoteFlat -> Closed`（§2.2），随后总仓按 §4.3 收口。
+
+crypto 平仓单被 `ReduceOnly` 拒单等价于交易所已无仓：镜像账本清零并立即
+对账收口，此后 dispatch 只对 `Active` 子仓平仓，禁止重发平仓单。CTP 服务端帧
+无今/昨粒度，不覆盖镜像，只留对账痕迹。
+
 ### 4.2 平总仓
 
 `InstrumentAction::CloseMaster { reason, is_stop_loss }`：
@@ -223,6 +243,8 @@ crypto 与期货在数量单位、乘数、保证金、时段、平今上的完�
 - 1:N：多个子仓同一总仓；只平一个不关总仓；`CloseMaster` 等全部子仓 `Closed` 后才关总仓。
 - 在途开仓遇到 `CloseMaster`：总仓保持 `Closing`，成交后立即补平，不提前 `Closed`。
 - 重启恢复：账本、总仓指针、旧数据迁移、对账顺序正确。
+- 平仓单回报 `Filled` 即子仓 `Closed`（不依赖 `filled_size` 与后续 bar）；CTP 多腿等最后一腿。
+- 远程确认无仓（`RemoteFlat`）→ 子仓 `Closed`，且此后不得重发平仓单。
 - 子仓/总仓双层上限、live `order_cash` 启动校验、live 加仓静默跳过均有测试。
 - 信号 ID 黄金值不变；`strategy_type` / 注册名 / 配置名一致。
 

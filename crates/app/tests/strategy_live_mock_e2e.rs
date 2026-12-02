@@ -567,6 +567,100 @@ async fn reduce_only_reject_maps_external_close() {
     h.shutdown().await;
 }
 
+/// 平仓单状态已 FILLED、但回报帧没有成交量/价且之后没有新 bar：
+/// 子仓必须按订单状态收口（Closed），不能停在 CloseRequested。
+///
+/// 原有链路只把 Filled 转成一笔成交排队，等下一根 bar 的 `sync_slot_fills`
+/// 才扣量；无 bar / 成交量为 0 时会永久挂起。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_order_filled_closes_sub_without_bar_or_fill_qty() {
+    let dir = tempfile::tempdir().unwrap();
+    let inst = perpetual_btc();
+    let h = spawn_harness(
+        dir.path(),
+        vec![
+            vec![open_action(&inst)],
+            Vec::new(), // 第 2 轮 Hold（等 FILL 落账为 Active）
+            vec![close_action(&inst)],
+        ],
+        None,
+    );
+    // 开仓链：提交 → ack → FILLED → 下一根 → Active。
+    h.send_bar(0, 100.0);
+    h.send_bar(1, 100.0);
+    let sub = h.wait_sub(SubPositionState::OpenRequested).await;
+    h.handle
+        .order_update(
+            "ord_1".into(),
+            None,
+            CoreOrderState::Filled,
+            1.0,
+            100.0,
+            Some("1".into()),
+            Some(sub.id.clone()),
+            None,
+            None,
+            Some(0.1),
+            h.t0 + ChronoDuration::minutes(2),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    h.send_bar(2, 100.0);
+    h.wait_sub(SubPositionState::Active).await;
+
+    // bar3 触发上一轮 flush：脚本第 3 拍 = 全平 → 子仓 CloseRequested。
+    h.send_bar(3, 100.0);
+    h.wait_sub(SubPositionState::CloseRequested).await;
+    let close_sid = h
+        .stub
+        .attempts
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("平仓腿必须已提交");
+    assert!(
+        close_sid.ends_with("_leg0"),
+        "拿到的是平仓腿 signal_id，实际 {close_sid}"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // FILLED 帧只带状态、不带成交量/价；此后不再喂 bar。
+    h.handle
+        .order_update(
+            "ord_2".into(),
+            None,
+            CoreOrderState::Filled,
+            0.0,
+            0.0,
+            None,
+            Some(close_sid),
+            None,
+            None,
+            None,
+            h.t0 + ChronoDuration::minutes(5),
+        )
+        .await
+        .unwrap();
+
+    let closed = h.wait_sub(SubPositionState::Closed).await;
+    assert_eq!(closed.qty, 0.0, "状态收口后子仓数量归零");
+    let masters = h.store.table::<MasterPosition>().list();
+    assert!(
+        masters
+            .iter()
+            .all(|m| m.state == MasterPositionState::Closed),
+        "最后一个子仓收口后总仓必须 Closed: {masters:?}"
+    );
+    assert_eq!(
+        h.stub.attempts.lock().unwrap().len(),
+        2,
+        "开仓 + 平仓各一次"
+    );
+    h.shutdown().await;
+}
+
 /// 重启先查后发：Store 预置 Active 子仓 + 远程镜像为空 → recover 装配期即
 /// 收敛（Closed），随后才消费已排队的 candle；全程零提交。
 /// （泵代码顺序（assemble→recover→restart_recovery/poll→loop）即断言对象）

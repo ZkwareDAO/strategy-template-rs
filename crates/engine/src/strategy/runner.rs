@@ -1405,6 +1405,79 @@ impl CrossSectionalRunnerGroup {
         Ok(report)
     }
 
+    /// 平仓信号订单被交易所确认完成（Filled）后的状态收口。
+    ///
+    /// 平仓是否落地以**订单状态**为准：原有链路只把 Filled 转成一笔成交
+    /// 排队到下一根 bar，且按回报 `filled_size` 扣量——无后续 bar 或成交量
+    /// 缺失时子仓会永久停在 `CloseRequested`。调用方（live actor）负责确认
+    /// 同一标的没有其它在途平仓腿（CTP 平今/平昨拆腿），避免第一条腿
+    /// Filled 就提前收口。
+    ///
+    /// 幂等：没有 `CloseRequested` 子仓时返回 false（已由成交/远程对账收口）。
+    pub fn close_sub_on_order_filled(
+        &mut self,
+        slot_idx: usize,
+        at: DateTime<Utc>,
+        exit_price: Option<f64>,
+        is_stop_loss: bool,
+    ) -> bool {
+        let Some(slot) = self.slots.get_mut(slot_idx) else {
+            return false;
+        };
+        // 只收「已发平仓单」的子仓：部分减仓直接走 close_qty_inner、不进
+        // CloseRequested，不能被订单状态误全平。
+        let Some(idx) = slot
+            .sub_positions
+            .iter()
+            .position(|s| s.state == SubPositionState::CloseRequested)
+        else {
+            return false;
+        };
+        let sub_id = slot.sub_positions[idx].id.clone();
+        let exit_qty = slot.sub_positions[idx].qty;
+        let entry_price = slot.sub_positions[idx].entry_price;
+        // 回报价缺失（状态帧不带价）时退回最近 mark，再退回开仓价。
+        let price = exit_price
+            .filter(|p| *p > 0.0)
+            .or(slot.last_mark)
+            .unwrap_or(entry_price);
+        let pos_before = if slot
+            .pos_sync
+            .pos
+            .as_ref()
+            .is_some_and(|p| p.position_id == sub_id)
+        {
+            slot.pos_sync.pos.take()
+        } else {
+            None
+        };
+        slot.sub_positions[idx].qty = 0.0;
+        slot.sub_positions[idx].state = SubPositionState::Closed;
+        slot.sub_positions[idx].closed_at = Some(at);
+        // 与成交路径同口径：终态子仓的 realized_pnl 必须有值。live 的权威
+        // 盈亏在服务端（Fill.realized_pnl 恒 0），这里只补 0，不伪造。
+        slot.sub_positions[idx].realized_pnl =
+            Some(slot.sub_positions[idx].realized_pnl.unwrap_or(0.0));
+        self.subs_changed = true;
+        self.fresh_opens.remove(&sub_id);
+        self.record_history_close(
+            slot_idx,
+            &sub_id,
+            at,
+            price,
+            is_stop_loss,
+            exit_qty,
+            Some("order_filled"),
+            pos_before.as_ref(),
+        );
+        self.settle_masters(at);
+        // 收口发生在 bar 之外：立即刷新净值，避免盘上组合行停留在平仓前的 NAV。
+        let nav = self.current_nav();
+        self.update_portfolio(nav);
+        self.persist_round();
+        true
+    }
+
     // ─── 轮次编排 ─────────────────────────────────────────────────────────
 
     fn on_bar(&mut self, slot_idx: usize, bar: Bar) -> Result<Option<RoundReport>> {

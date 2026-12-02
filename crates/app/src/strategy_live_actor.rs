@@ -26,8 +26,10 @@ use std::time::Duration;
 use anyhow::anyhow;
 use chrono::{DateTime, Utc};
 use strategy_core::candle::Candle;
+use strategy_core::order::OrderState;
 use strategy_core::signal::Side;
 use strategy_core::IntentKind;
+use strategy_core::SignalStatus;
 use strategy_engine::core::bar::{Timeframe, VecEventSource};
 use strategy_engine::core::exchange::SourceRequest;
 use strategy_engine::core::identity::RunMode;
@@ -572,6 +574,31 @@ impl StrategyLiveKernel {
                 error!(error = %e, "strategy live：委托要素落账失败");
             }
         }
+        // 订单状态驱动收口：平仓单 Filled 即视为平仓完成，不等下一根 bar
+        // 的成交队列，也不依赖回报帧的 filled_size。同一标的还有在途平仓
+        // 腿（CTP 平今/平昨）时等最后一条腿终结，避免提前收口。
+        let close_filled = if u.state == OrderState::Filled {
+            let sid = u
+                .signal_id
+                .clone()
+                .or_else(|| live.manager().intent_for_order(&u.order_id).map(|i| i.id));
+            sid.and_then(|sid| {
+                let manager = live.manager();
+                let intent = manager.intent_for_signal(&sid)?;
+                if intent.kind != IntentKind::Close
+                    || manager.status_of(&sid) != Some(SignalStatus::Filled)
+                {
+                    return None;
+                }
+                let other_in_flight = manager
+                    .pending_close_intents()
+                    .into_iter()
+                    .any(|i| i.id != sid && i.symbol == intent.symbol);
+                (!other_in_flight).then_some((intent.stop_order_id.is_some(), u.avg_price))
+            })
+        } else {
+            None
+        };
         self.reduce_only_external_close(
             i,
             &u.order_id,
@@ -579,7 +606,23 @@ impl StrategyLiveKernel {
             u.message.as_deref(),
             u.event_time,
         );
-        // 成交在下一轮轮首 `sync_slot_fills` 落 SubPosition（C7：raw 原样）。
+        if let Some((is_stop_loss, avg_price)) = close_filled {
+            if self.group.close_sub_on_order_filled(
+                i,
+                u.event_time,
+                (avg_price > 0.0).then_some(avg_price),
+                is_stop_loss,
+            ) {
+                info!(
+                    slot = i,
+                    order_id = %u.order_id,
+                    signal_id = ?u.signal_id,
+                    "strategy live：平仓单 Filled，子仓按订单状态收口"
+                );
+            }
+        }
+        // 成交仍在下一轮轮首 `sync_slot_fills` 落 SubPosition（C7：raw 原样）；
+        // 上一步只保证「订单已完成」时子仓不会漏收口。
     }
 
     /// 订单归属定位：signal_id 优先（意图在所有 slot 内核持久化），
